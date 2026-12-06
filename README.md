@@ -5,7 +5,7 @@ This tool combines multiple PTI data stream to one for Z-Wave Zniffer applicatio
 # Requirements
 
 - Wired network access
-- One WSTK / WPK board with any Z-Wave capable radio board for all the Z-Wave channels to monitor, at most five: Classic channels 0-2 + LR-A and LR B.
+- One WSTK / WPK board with any Z-Wave capable radio board for every Z-Wave channels to monitor, at most five: Classic channels 0-2 + LR-A and LR B.
 - RAILtest application
 
 ## Preparation / Usage
