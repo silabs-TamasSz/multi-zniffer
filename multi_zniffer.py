@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import ipaddress
 import socket
 import threading
 import time
@@ -15,6 +16,7 @@ from typing import Iterable
 START = 0x5B
 END = 0x5D
 PROMPT = b"> "
+SYNC_PROMPTS = (b"WPK> ", b"WSTK> ")
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class DeviceConfig:
     host: str
     source_port: int
     command_port: int
+    sync_port: int
     commands: list[str]
     info: dict[str, str]
 
@@ -54,10 +57,38 @@ def parse_commands(raw: str) -> list[str]:
     return commands
 
 
+def is_true(value: str | None) -> bool:
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "on", "timeserver"}
+
+
+def resolve_ipv4(host: str) -> str:
+    """Resolve host to a numeric IPv4 string.
+
+    time client accepts only IPv4 literals, so this helper guarantees that
+    output format before sending the command.
+    """
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ipaddress.AddressValueError:
+        pass
+
+    infos = socket.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    for info in infos:
+        addr = info[4][0]
+        try:
+            return str(ipaddress.IPv4Address(addr))
+        except ipaddress.AddressValueError:
+            continue
+    raise OSError(f"No IPv4 address found for host: {host}")
+
+
 def load_devices_from_config(
     file_path: str,
     default_source_port: int,
     default_command_port: int,
+    default_sync_port: int,
 ) -> tuple[dict[str, str], list[DeviceConfig]]:
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(file_path, encoding="utf-8")
@@ -85,6 +116,7 @@ def load_devices_from_config(
         command_port = parser.getint(
             section, "command_port", fallback=default_command_port
         )
+        sync_port = parser.getint(section, "sync_port", fallback=default_sync_port)
         commands = parse_commands(parser.get(section, "commands", fallback=""))
         info: dict[str, str] = {}
         for key, value in parser.items(section):
@@ -95,6 +127,7 @@ def load_devices_from_config(
                 "commands",
                 "source_port",
                 "command_port",
+                "sync_port",
             }:
                 continue
             info[key] = value.strip()
@@ -104,6 +137,7 @@ def load_devices_from_config(
                 host=host,
                 source_port=source_port,
                 command_port=command_port,
+                sync_port=sync_port,
                 commands=commands,
                 info=info,
             )
@@ -115,6 +149,7 @@ def load_devices_from_legacy_config(
     file_path: str,
     default_source_port: int,
     default_command_port: int,
+    default_sync_port: int,
 ) -> tuple[dict[str, str], list[DeviceConfig]]:
     """Parse legacy format:
 
@@ -147,6 +182,8 @@ def load_devices_from_legacy_config(
             if "=" in token:
                 key, value = token.split("=", 1)
                 info[key.strip()] = value.strip()
+            elif token.lower() == "timeserver":
+                info["timeserver"] = "true"
         commands: list[str] = []
         while idx < len(lines):
             item = lines[idx].strip()
@@ -168,6 +205,7 @@ def load_devices_from_legacy_config(
                 host=host,
                 source_port=int(info.get("source_port", default_source_port)),
                 command_port=int(info.get("command_port", default_command_port)),
+                sync_port=int(info.get("sync_port", default_sync_port)),
                 commands=commands,
                 info=info,
             )
@@ -235,12 +273,14 @@ class MergeProxy:
         listen_port: int,
         reconnect_delay: float,
         command_timeout: float,
+        sync_enabled: bool,
     ):
         self.devices = devices
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.reconnect_delay = reconnect_delay
         self.command_timeout = command_timeout
+        self.sync_enabled = sync_enabled
         self.stop_event = threading.Event()
         self.client_lock = threading.Lock()
         self.send_lock = threading.Lock()
@@ -272,6 +312,12 @@ class MergeProxy:
             self.set_client(None)
 
     def wait_for_prompt(self, sock: socket.socket) -> bool:
+        ok, _ = self.read_until_prompt(sock, prompts=(PROMPT,))
+        return ok
+
+    def read_until_prompt(
+        self, sock: socket.socket, prompts: tuple[bytes, ...]
+    ) -> tuple[bool, bytes]:
         deadline = time.monotonic() + self.command_timeout
         buf = bytearray()
         while time.monotonic() < deadline:
@@ -282,30 +328,145 @@ class MergeProxy:
             except socket.timeout:
                 continue
             if not data:
-                return False
+                return False, bytes(buf)
             buf.extend(data)
-            if PROMPT in buf:
-                return True
+            for prompt in prompts:
+                if prompt in buf:
+                    return True, bytes(buf)
             if len(buf) > 4096:
                 del buf[:-32]
-        return False
+        return False, bytes(buf)
+
+    def log_device_io(self, prefix: str, direction: str, text: str) -> None:
+        clean = text.replace("\r", "")
+        lines = clean.split("\n")
+        for line in lines:
+            if line == "":
+                continue
+            self.log(f"[{prefix}] {direction}: {line}")
+
+    def send_config_command(
+        self,
+        sock: socket.socket,
+        prefix: str,
+        command: str,
+        prompts: tuple[bytes, ...],
+        expected_text: str | None = None,
+        line_ending: str = "\n",
+    ) -> bool:
+        self.log_device_io(prefix, "TX", command if command else "<empty>")
+        sock.sendall((command + line_ending).encode("utf-8"))
+        ok, response = self.read_until_prompt(sock, prompts=prompts)
+        response_text = response.decode("utf-8", errors="replace")
+        self.log_device_io(prefix, "RX", response_text)
+        if not ok:
+            self.log(f"[{prefix}] prompt timeout")
+            return False
+        if expected_text and expected_text not in response_text:
+            self.log(
+                f"[{prefix}] expected response not found: {expected_text}"
+            )
+            return False
+        if "Error:" in response_text:
+            self.log(f"[{prefix}] device reported an error")
+            return False
+        return True
+
+    def configure_time_endpoint(self, device: DeviceConfig, command: str) -> bool:
+        try:
+            with socket.create_connection(
+                (device.host, device.sync_port), timeout=self.command_timeout
+            ) as sync_sock:
+                prefix = f"sync {device.label}"
+                self.log(
+                    f"[sync {device.label}] connected to {device.host}:{device.sync_port}"
+                )
+                if not self.send_config_command(
+                    sync_sock,
+                    prefix,
+                    "",
+                    prompts=SYNC_PROMPTS,
+                    line_ending="\r\n",
+                ):
+                    self.log(f"[sync {device.label}] WPK/WSTK prompt not received")
+                    return False
+
+                expected_text = "Time service switched to mode: client"
+                if command == "time server":
+                    expected_text = "Time service switched to mode: server"
+
+                if not self.send_config_command(
+                    sync_sock,
+                    prefix,
+                    command,
+                    prompts=SYNC_PROMPTS,
+                    expected_text=expected_text,
+                    line_ending="\r\n",
+                ):
+                    return False
+                self.log(f"[sync {device.label}] applied: {command}")
+                return True
+        except OSError as exc:
+            self.log(f"[sync {device.label}] connection error: {exc}")
+            return False
+
+    def synchronize_time(self) -> None:
+        if not self.sync_enabled:
+            self.log("[sync] disabled by CLI option")
+            return
+
+        server: DeviceConfig | None = None
+        clients: list[DeviceConfig] = []
+        for device in self.devices:
+            if server is None and is_true(device.info.get("timeserver")):
+                server = device
+            else:
+                clients.append(device)
+
+        if server is None:
+            self.log("[sync] no timeserver marker found in config, skipping")
+            return
+
+        try:
+            server_ip = resolve_ipv4(server.host)
+        except OSError as exc:
+            self.log(f"[sync] failed to resolve server IP for {server.host}: {exc}")
+            return
+
+        self.log(f"[sync] server is {server.label} ({server_ip})")
+        if not self.configure_time_endpoint(server, "time server"):
+            self.log("[sync] server configuration failed, skipping clients")
+            return
+
+        for client in clients:
+            self.configure_time_endpoint(client, f"time client {server_ip}")
 
     def initialize_device(self, device: DeviceConfig) -> bool:
         try:
             with socket.create_connection(
                 (device.host, device.command_port), timeout=self.command_timeout
             ) as cmd_sock:
+                prefix = f"init {device.label}"
                 self.log(
                     f"[init {device.label}] connected to {device.host}:{device.command_port}"
                 )
                 # Wake the RAILtest console first and require a prompt.
-                cmd_sock.sendall(b"\n")
-                if not self.wait_for_prompt(cmd_sock):
+                if not self.send_config_command(
+                    cmd_sock,
+                    prefix,
+                    "",
+                    prompts=(PROMPT,),
+                ):
                     self.log(f"[init {device.label}] prompt not received after empty line")
                     return False
                 for command in device.commands:
-                    cmd_sock.sendall(f"{command}\n".encode("utf-8"))
-                    if not self.wait_for_prompt(cmd_sock):
+                    wrapped = f"{command}"
+                    if not self.send_config_command(
+                        cmd_sock,
+                        prefix,
+                        wrapped,
+                        prompts=(PROMPT,),
+                    ):
                         self.log(
                             f"[init {device.label}] prompt timeout after command: {command}"
                         )
@@ -368,6 +529,8 @@ class MergeProxy:
     def run(self) -> None:
         if not self.devices:
             raise ValueError("No source devices were provided.")
+
+        self.synchronize_time()
 
         threads = [
             threading.Thread(target=self.source_worker, args=(device,), daemon=True)
@@ -438,6 +601,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="Timeout in seconds waiting for RAILtest prompt (default: 5.0)",
     )
+    parser.add_argument(
+        "--sync",
+        choices=["enable", "disable"],
+        default="enable",
+        help="Enable or disable WPK/WSTK time synchronization (default: enable)",
+    )
+    parser.add_argument(
+        "--sync-port",
+        type=int,
+        default=4902,
+        help="WPK/WSTK configuration TCP port used for time sync (default: 4902)",
+    )
     return parser
 
 
@@ -449,6 +624,7 @@ def main() -> int:
     listen_port = args.listen_port
     source_port = args.source_port
     command_port = args.command_port
+    sync_port = args.sync_port
     reconnect_delay = args.reconnect_delay
     command_timeout = args.command_timeout
 
@@ -465,12 +641,14 @@ def main() -> int:
                 str(config_path),
                 default_source_port=source_port,
                 default_command_port=command_port,
+                default_sync_port=sync_port,
             )
         else:
             proxy_values, devices = load_devices_from_legacy_config(
                 str(config_path),
                 default_source_port=source_port,
                 default_command_port=command_port,
+                default_sync_port=sync_port,
             )
         listen_host = proxy_values.get("listen_host", listen_host)
         listen_port = int(proxy_values.get("listen_port", str(listen_port)))
@@ -484,6 +662,7 @@ def main() -> int:
                 host=host,
                 source_port=source_port,
                 command_port=command_port,
+                sync_port=sync_port,
                 commands=[],
                 info={},
             )
@@ -506,6 +685,7 @@ def main() -> int:
         listen_port=listen_port,
         reconnect_delay=reconnect_delay,
         command_timeout=command_timeout,
+        sync_enabled=(args.sync == "enable"),
     )
     proxy.run()
     return 0

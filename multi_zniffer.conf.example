@@ -1,4 +1,4 @@
-jlink440315997 {
+jlink440315997 timeserver {
 "reset"
 "rx 0",
 "setzwavemode 1 3",
